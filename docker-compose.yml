@@ -1,0 +1,351 @@
+services:
+
+  # ── Databases ──────────────────────────────────────────────
+
+  mongodb:
+    image: mongo:8.0
+    container_name: rxsoft-mongodb
+    restart: unless-stopped
+    mem_limit: 512m
+    command:
+      - "--replSet"
+      - "rs0"
+      - "--bind_ip_all"
+      - "--keyFile"
+      - "/etc/mongo-keyfile"
+      - "--wiredTigerCacheSizeGB"
+      - "1"
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: admin123
+      MONGO_INITDB_DATABASE: conversation_engine
+    volumes:
+      - mongo_data:/data/db
+      - mongo_config:/data/configdb
+      - ../conversation-engine/mongo-keyfile:/etc/mongo-keyfile:ro
+    healthcheck:
+      test: >
+        mongosh --username admin --password admin123 --authenticationDatabase admin
+        --eval "db.adminCommand('ping').ok"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rxsoft
+
+  mongo-init:
+    image: mongo:8.0
+    container_name: rxsoft-mongo-init
+    mem_limit: 128m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - rxsoft
+    entrypoint: >
+      bash -c "
+      until mongosh --host mongodb --username admin --password admin123
+        --authenticationDatabase admin --eval 'rs.status()' 2>/dev/null; do
+        echo 'Waiting for MongoDB...'; sleep 2;
+      done;
+      mongosh --host mongodb --username admin --password admin123
+        --authenticationDatabase admin --eval '
+        rs.initiate({
+          _id: \"rs0\",
+          members: [{ _id: 0, host: \"mongodb:27017\" }]
+        });
+      ' 2>/dev/null;
+      echo 'Replica set initialized.';
+      "
+
+  postgres:
+    image: postgres:16
+    container_name: rxsoft-postgres
+    restart: unless-stopped
+    mem_limit: 512m
+    shm_size: 256m
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rxsoft
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "work_mem=16MB"
+
+  # ── Backend Services ───────────────────────────────────────
+
+  rxsoft-backend:
+    image: node:22
+    container_name: rxsoft-backend
+    mem_limit: 1g
+    working_dir: /workspace
+    command: >
+      sh -c "
+      corepack enable &&
+      yarn install &&
+      yarn start:dev
+      "
+    ports:
+      - "8000:8080"
+    environment:
+      YARN_HTTP_TIMEOUT: 300000
+      PORT: 8080
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: rxsoft
+      DB_SYNCHRONIZE: "true"
+      MONGODB_URI: "mongodb://admin:admin123@mongodb:27017/apm_campaign?authSource=admin&directConnection=true"
+      SEED_ON_START: "false"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - ../rxsoft-backend:/workspace
+      - rxsoft-backend_node_modules:/workspace/node_modules
+      - ~/.yarn/berry/cache:/root/.yarn/berry/cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+      - rxsoft
+
+  rxsoft-lis-backend:
+    image: node:22
+    container_name: rxsoft-lis-backend
+    mem_limit: 512m
+    working_dir: /workspace
+    command: >
+      sh -c "
+      npm config set fetch-timeout 300000 &&
+      npm install &&
+      npm run start:dev
+      "
+    ports:
+      - "8002:8091"
+    environment:
+      PORT: 8091
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: lis
+      DB_SYNCHRONIZE: "true"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8091/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - ../rxsoft-lis-backend:/workspace
+      - rxsoft-lis-backend_node_modules:/workspace/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - rxsoft
+
+  conversation-engine:
+    image: node:22
+    container_name: rxsoft-conversation-engine
+    mem_limit: 1g
+    working_dir: /workspace
+    command: >
+      sh -c "
+      corepack enable &&
+      yarn install &&
+      yarn start:dev
+      "
+    ports:
+      - "8001:8090"
+    environment:
+      YARN_HTTP_TIMEOUT: 300000
+      PORT: 8090
+      MONGODB_URI: "mongodb://admin:admin123@mongodb:27017/conversation_engine?authSource=admin&directConnection=true"
+      SEED_ON_STARTUP: "true"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8090/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    volumes:
+      - ../conversation-engine:/workspace
+      - conversation-engine_node_modules:/workspace/node_modules
+      - ~/.yarn/berry/cache:/root/.yarn/berry/cache
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - rxsoft
+
+  healthcare-concepts:
+    image: node:22
+    container_name: rxsoft-healthcare-concepts
+    mem_limit: 1024m
+    working_dir: /workspace
+    command: >
+      sh -c "
+      corepack enable &&
+      yarn install &&
+      yarn start:dev
+      "
+    ports:
+      - "8004:3011"
+    environment:
+      YARN_HTTP_TIMEOUT: 300000
+      PORT: 3011
+      DB_TYPE: sqlite
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3011/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - ../healthcare-concepts:/workspace
+      - healthcare-concepts_node_modules:/workspace/node_modules
+      - ~/.yarn/berry/cache:/root/.yarn/berry/cache
+    networks:
+      - rxsoft
+
+  healthcare-interop:
+    image: node:22
+    container_name: rxsoft-healthcare-interop
+    mem_limit: 512m
+    working_dir: /workspace
+    command: >
+      sh -c "
+      npm config set fetch-timeout 300000 &&
+      npm install &&
+      npm run start:dev
+      "
+    ports:
+      - "8003:3000"
+    environment:
+      PORT: 3000
+      DB_TYPE: sqlite
+      CODING_CONCEPT_BASE_URL: http://healthcare-concepts:3011/api/v1
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - ../healthcare-interoperability-switch:/workspace
+      - healthcare-interop_node_modules:/workspace/node_modules
+    depends_on:
+      healthcare-concepts:
+        condition: service_healthy
+    networks:
+      - rxsoft
+
+  # ── Frontend ───────────────────────────────────────────────
+
+  rxsoft-admin:
+    image: node:22
+    container_name: rxsoft-admin
+    mem_limit: 512m
+    working_dir: /workspace
+    command: >
+      sh -c "
+      corepack enable &&
+      yarn install &&
+      yarn dev --host 0.0.0.0 --port 5173
+      "
+    ports:
+      - "8080:5173"
+    environment:
+      YARN_HTTP_TIMEOUT: 300000
+      VITE_RXSOFT_API_URL: http://localhost:8000/api
+      VITE_LIS_API_URL: http://localhost:8002
+      VITE_CONVERSATION_API_URL: http://localhost:8001/api
+      VITE_COMMUNICATION_API_URL: http://localhost:8003/api/v1
+      VITE_CODING_CONCEPT_API_URL: http://localhost:8004/api/v1
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:5173/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - ../rxsoft-admin-3:/workspace
+      - rxsoft-admin_node_modules:/workspace/node_modules
+      - ~/.yarn/berry/cache:/root/.yarn/berry/cache
+    networks:
+      - rxsoft
+
+  # ── Admin Tools (optional — start via ENABLED_SERVICES) ────
+
+  adminer:
+    image: adminer
+    container_name: rxsoft-adminer
+    profiles: ["tools"]
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - rxsoft
+
+  mongo-express:
+    image: mongo-express:latest
+    container_name: rxsoft-mongo-express
+    profiles: ["tools"]
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "8082:8081"
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: admin
+      ME_CONFIG_MONGODB_ADMINPASSWORD: admin123
+      ME_CONFIG_MONGODB_URL: mongodb://admin:admin123@mongodb:27017/?authSource=admin
+      ME_CONFIG_BASICAUTH: false
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - rxsoft
+
+networks:
+  rxsoft:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  mongo_config:
+  postgres_data:
+  rxsoft-backend_node_modules:
+  rxsoft-lis-backend_node_modules:
+  conversation-engine_node_modules:
+  healthcare-concepts_node_modules:
+  healthcare-interop_node_modules:
+  rxsoft-admin_node_modules:
