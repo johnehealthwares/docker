@@ -3,10 +3,11 @@ services:
   # ── Databases ──────────────────────────────────────────────
 
   mongodb:
+    profiles: ["mongodb"]
     image: mongo:8.0
     container_name: rxsoft-mongodb
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: ${MEM_MONGODB:-512m}
     command:
       - "--replSet"
       - "rs0"
@@ -24,47 +25,35 @@ services:
     volumes:
       - mongo_data:/data/db
       - mongo_config:/data/configdb
-      - ./mongo-keyfile:/etc/mongo-keyfile:ro
+      - ./mongodb/mongo-keyfile:/etc/mongo-keyfile:ro
     healthcheck:
       test: >
         mongosh --username admin --password admin123 --authenticationDatabase admin
         --eval "db.adminCommand('ping').ok"
       interval: 10s
-      timeout: 5s
+      timeout: 15s
       retries: 5
     networks:
       - rxsoft
 
   mongo-init:
+    profiles: ["mongo-init"]
     image: mongo:8.0
     container_name: rxsoft-mongo-init
-    mem_limit: 128m
-    depends_on:
-      mongodb:
-        condition: service_healthy
+    mem_limit: ${MEM_MONGO_INIT:-128m}
     networks:
       - rxsoft
-    entrypoint: >
-      bash -c "
-      until mongosh --host mongodb --username admin --password admin123
-        --authenticationDatabase admin --eval 'rs.status()' 2>/dev/null; do
-        echo 'Waiting for MongoDB...'; sleep 2;
-      done;
-      mongosh --host mongodb --username admin --password admin123
-        --authenticationDatabase admin --eval '
-        rs.initiate({
-          _id: \"rs0\",
-          members: [{ _id: 0, host: \"mongodb:27017\" }]
-        });
-      ' 2>/dev/null;
-      echo 'Replica set initialized.';
-      "
+    volumes:
+      - ./mongo-init/init.sh:/mongo-init.sh:ro
+    entrypoint: ["bash", "/mongo-init.sh"]
+
 
   postgres:
+    profiles: ["postgres"]
     image: postgres:16
     container_name: rxsoft-postgres
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: ${MEM_POSTGRES:-512m}
     shm_size: 256m
     environment:
       POSTGRES_USER: postgres
@@ -73,6 +62,7 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -92,11 +82,13 @@ services:
   # ── Backend Services ───────────────────────────────────────
 
   rxsoft-backend:
+    profiles: ["rxsoft-backend"]
     build:
       context: ../rxsoft-backend
       dockerfile: ../docker/Dockerfile.rxsoft-backend
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/rxsoft-backend:latest
     container_name: rxsoft-backend
-    mem_limit: 512m
+    mem_limit: ${MEM_RXSOFT_BACKEND:-512m}
     restart: unless-stopped
     ports:
       - "8000:8080"
@@ -107,30 +99,30 @@ services:
       DB_USER: postgres
       DB_PASSWORD: postgres
       DB_NAME: rxsoft
-      DB_SYNCHRONIZE: "false"
+      DB_SYNCHRONIZE: "true"
       NODE_ENV: production
       MONGODB_URI: "mongodb://admin:admin123@mongodb:27017/apm_campaign?authSource=admin&directConnection=true"
       SEED_ON_START: "false"
+      JWT_ACCESS_SECRET: admin-access-secret
+      JWT_REFRESH_SECRET: admin-refresh-secret
+      INTERNAL_API_KEY: rxsoft-internal-key
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/"]
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:8080/',r=>process.exit(0)).on('error',e=>process.exit(1))"]
       interval: 30s
-      timeout: 10s
+      timeout: 15s
       retries: 5
       start_period: 30s
-    depends_on:
-      postgres:
-        condition: service_healthy
-      mongodb:
-        condition: service_healthy
     networks:
       - rxsoft
 
   rxsoft-lis-backend:
+    profiles: ["rxsoft-lis-backend"]
     build:
       context: ../rxsoft-lis-backend
       dockerfile: ../docker/Dockerfile.rxsoft-lis-backend
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/rxsoft-lis-backend:latest
     container_name: rxsoft-lis-backend
-    mem_limit: 256m
+    mem_limit: ${MEM_RXSOFT_LIS_BACKEND:-256m}
     restart: unless-stopped
     ports:
       - "8002:8091"
@@ -141,7 +133,7 @@ services:
       DB_USER: postgres
       DB_PASSWORD: postgres
       DB_NAME: lis
-      DB_SYNCHRONIZE: "false"
+      DB_SYNCHRONIZE: "true"
       NODE_ENV: production
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:8091/"]
@@ -149,18 +141,17 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
-    depends_on:
-      postgres:
-        condition: service_healthy
     networks:
       - rxsoft
 
   conversation-engine:
+    profiles: ["conversation-engine"]
     build:
       context: ../conversation-engine
       dockerfile: ../docker/Dockerfile.conversation-engine
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/conversation-engine:latest
     container_name: rxsoft-conversation-engine
-    mem_limit: 1g
+    mem_limit: ${MEM_CONVERSATION_ENGINE:-1g}
     restart: unless-stopped
     ports:
       - "8001:8090"
@@ -175,25 +166,27 @@ services:
       timeout: 10s
       retries: 5
       start_period: 60s
-    depends_on:
-      mongodb:
-        condition: service_healthy
     networks:
       - rxsoft
 
   healthcare-concepts:
+    profiles: ["healthcare-concepts"]
     build:
-      context: ../healthcare-concepts
+      context: ../common-healthcare-resources
       dockerfile: ../docker/Dockerfile.healthcare-concepts
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/healthcare-concepts:latest
     container_name: rxsoft-healthcare-concepts
-    mem_limit: 256m
+    mem_limit: ${MEM_HEALTHCARE_CONCEPTS:-256m}
     restart: unless-stopped
     ports:
       - "8004:3011"
     environment:
       PORT: 3011
       DB_TYPE: sqlite
+      DB_NAME: coding-concepts.sqlite
       NODE_ENV: production
+    volumes:
+      - sqlite_concepts_data:/app
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3011/"]
       interval: 30s
@@ -204,54 +197,125 @@ services:
       - rxsoft
 
   healthcare-interop:
+    profiles: ["healthcare-interop"]
     build:
       context: ../healthcare-interoperability-switch
       dockerfile: ../docker/Dockerfile.healthcare-interop
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/healthcare-interop:latest
     container_name: rxsoft-healthcare-interop
-    mem_limit: 256m
+    mem_limit: ${MEM_HEALTHCARE_INTEROP:-256m}
     restart: unless-stopped
     ports:
       - "8003:3000"
     environment:
       PORT: 3000
       DB_TYPE: sqlite
+      DB_NAME: interop.sqlite
       NODE_ENV: production
       CODING_CONCEPT_BASE_URL: http://healthcare-concepts:3011/api/v1
+    volumes:
+      - sqlite_interop_data:/app
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/"]
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 30s
-    depends_on:
-      healthcare-concepts:
-        condition: service_healthy
     networks:
       - rxsoft
 
   # ── Frontend ───────────────────────────────────────────────
 
   rxsoft-admin:
+    profiles: ["rxsoft-admin"]
     build:
-      context: ../rxsoft-admin-3
+      context: ../common-admin
       dockerfile: ../docker/Dockerfile.rxsoft-admin
+      args:
+        VITE_RXSOFT_API_URL: /api/backend
+        VITE_IDENTITY_API_URL: /api/identity
+        VITE_LIS_API_URL: /api/lis
+        VITE_CONVERSATION_API_URL: /api/conversation
+        VITE_COMMUNICATION_API_URL: /api/communication
+        VITE_CODING_CONCEPT_API_URL: /api/coding
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/rxsoft-admin:latest
     container_name: rxsoft-admin
-    mem_limit: 128m
+    mem_limit: ${MEM_RXSOFT_ADMIN:-128m}
     restart: unless-stopped
     ports:
       - "80:80"
     environment:
-      VITE_RXSOFT_API_URL: http://localhost:8000/api
-      VITE_LIS_API_URL: http://localhost:8002
-      VITE_CONVERSATION_API_URL: http://localhost:8001/api
-      VITE_COMMUNICATION_API_URL: http://localhost:8003/api/v1
-      VITE_CODING_CONCEPT_API_URL: http://localhost:8004/api/v1
+      VITE_RXSOFT_API_URL: /api/backend
+      VITE_IDENTITY_API_URL: /api/identity
+      VITE_LIS_API_URL: /api/lis
+      VITE_CONVERSATION_API_URL: /api/conversation
+      VITE_COMMUNICATION_API_URL: /api/communication
+      VITE_CODING_CONCEPT_API_URL: /api/coding
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost/"]
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1/"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 10s
+    networks:
+      - rxsoft
+
+  rxsoft-identity:
+    profiles: ["rxsoft-identity"]
+    build:
+      context: ../identity
+      dockerfile: ../docker/Dockerfile.rxsoft-identity
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/rxsoft-identity:latest
+    container_name: rxsoft-identity
+    mem_limit: ${MEM_RXSOFT_IDENTITY:-256m}
+    restart: unless-stopped
+    ports:
+      - "8005:8092"
+    environment:
+      PORT: 8092
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: identity
+      DB_SYNCHRONIZE: "true"
+      NODE_ENV: production
+      JWT_ACCESS_SECRET: admin-access-secret
+      JWT_REFRESH_SECRET: admin-refresh-secret
+      INTERNAL_API_KEY: rxsoft-internal-key
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:8092/',r=>process.exit(0)).on('error',e=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - rxsoft
+
+  # ── Website ────────────────────────────────────────────────
+
+  ehealthwares:
+    profiles: ["ehealthwares"]
+    build:
+      context: ../ehealthwares
+      dockerfile: ../docker/Dockerfile.ehealthwares
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION:-eu-west-1}.amazonaws.com/ehealthwares:latest
+    container_name: rxsoft-ehealthwares
+    mem_limit: ${MEM_EHEALTHWARES:-256m}
+    restart: unless-stopped
+    ports:
+      - "8083:3000"
+    environment:
+      NODE_ENV: production
+      HOSTNAME: "0.0.0.0"
+      API_URL: http://api.ehealthwares.com
+      NEXT_PUBLIC_API_URL: http://www.ehealthwares.com
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/',r=>process.exit(0)).on('error',e=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     networks:
       - rxsoft
 
@@ -260,23 +324,20 @@ services:
   adminer:
     image: adminer
     container_name: rxsoft-adminer
-    profiles: ["tools"]
+    profiles: ["adminer"]
     restart: unless-stopped
-    mem_limit: 64m
+    mem_limit: ${MEM_ADMINER:-64m}
     ports:
       - "8081:8080"
-    depends_on:
-      postgres:
-        condition: service_healthy
     networks:
       - rxsoft
 
   mongo-express:
     image: mongo-express:latest
     container_name: rxsoft-mongo-express
-    profiles: ["tools"]
+    profiles: ["mongo-express"]
     restart: unless-stopped
-    mem_limit: 64m
+    mem_limit: ${MEM_MONGO_EXPRESS:-64m}
     ports:
       - "8082:8081"
     environment:
@@ -284,9 +345,6 @@ services:
       ME_CONFIG_MONGODB_ADMINPASSWORD: admin123
       ME_CONFIG_MONGODB_URL: mongodb://admin:admin123@mongodb:27017/?authSource=admin
       ME_CONFIG_BASICAUTH: false
-    depends_on:
-      mongodb:
-        condition: service_healthy
     networks:
       - rxsoft
 
@@ -298,3 +356,5 @@ volumes:
   mongo_data:
   mongo_config:
   postgres_data:
+  sqlite_concepts_data:
+  sqlite_interop_data:
